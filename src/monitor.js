@@ -1,7 +1,9 @@
+import dns from "node:dns"
+dns.setDefaultResultOrder("ipv4first")
+
 import { chromium } from "playwright"
 
 import {
-  TELEGRAM_API,
   TELEGRAM_BOT_TOKEN,
   TELEGRAM_CHAT_ID,
   TELEGRAM_UPDATE_CHAT_TITLE,
@@ -99,11 +101,16 @@ function checkIsOutage(info) {
   console.log("🌀 Checking power outage...")
 
   const house = info.data[HOUSE]
-  if (!house) throw Error(`❌ House ${HOUSE} not found.`)
+  if (!house) {
+    console.log("📋 Available houses:", Object.keys(info.data || {}).join(", "))
+    throw Error(`❌ House ${HOUSE} not found.`)
+  }
+
+  console.log("🏠 DTEK raw status:", JSON.stringify(house))
 
   const { sub_type, start_date, end_date, type } = house
   const isOutageDetected =
-    sub_type !== "" || start_date !== "" || end_date !== "" || type !== ""
+    Boolean(sub_type) || Boolean(start_date) || Boolean(end_date) || Boolean(type)
 
   isOutageDetected
     ? console.log("🚨 Power outage detected!")
@@ -115,14 +122,15 @@ function checkIsOutage(info) {
 function checkIsScheduled(info) {
   console.log("🌀 Checking whether power outage scheduled...")
 
-  const { sub_type } = info?.data?.[HOUSE] || {}
-  const isScheduled =
-    !sub_type.toLowerCase().includes("авар") &&
-    !sub_type.toLowerCase().includes("екст")
+  const { sub_type = "", type = "" } = info?.data?.[HOUSE] || {}
+  const fullText = `${type} ${sub_type}`.toLowerCase()
+
+  // Вважаємо плановим лише якщо прямо вказано "графік"
+  const isScheduled = fullText.includes("графік")
 
   isScheduled
-    ? console.log("🗓️ Power outage scheduled!")
-    : console.log("⚠️ Power outage not scheduled!")
+    ? console.log("🗓️ Power outage scheduled (ignored)!")
+    : console.log("⚠️ Unscheduled power outage confirmed!")
 
   return isScheduled
 }
@@ -130,17 +138,15 @@ function checkIsScheduled(info) {
 function generateOutageText(info) {
   const { sub_type, start_date, end_date } = info?.data?.[HOUSE] || {}
 
-  const reason = capitalize(sub_type)
-  const begin = start_date.split(" ")[0]
-  const end = end_date.split(" ")[0]
+  const reason = capitalize(sub_type || "Аварійне / позапланове відключення")
+  const begin = start_date ? start_date.split(" ")[0] : "—"
+  const end = end_date ? end_date.split(" ")[0] : "—"
 
-  const outageText = [
+  return [
     `🪫 <code>${begin} — ${end}</code>`,
     "",
     `⚠️ <i>${reason}.</i>`,
   ].join("\n")
-
-  return outageText
 }
 
 function generateMessage(info, isOutage) {
@@ -154,13 +160,14 @@ function generateMessage(info, isOutage) {
     : "⚡️ <b>Позапланове відключення завершено</b>"
   const outageText = isOutage ? generateOutageText(info) : undefined
 
+  const timeOnly = getCurrentTime().split(" ")[1]
+
   const text = [
     title,
     TARGET ? `📍 ${ADDRESS}` : undefined,
     outageText,
     "",
-    `📢 <i>${update}</i>`,
-    `🤖 <i>${getCurrentTime()}</i>`,
+    `<i>Оновлено ${timeOnly}</i>`,
   ]
     .filter((line) => line !== undefined)
     .join("\n")
@@ -171,10 +178,12 @@ function generateMessage(info, isOutage) {
 async function updateChatTitle(isOutage) {
   if (!TELEGRAM_UPDATE_CHAT_TITLE || TARGET) return
 
+  const token = TELEGRAM_BOT_TOKEN?.trim()
+  const chatId = TELEGRAM_CHAT_ID?.trim()
+
   try {
-    const chat = await fetch(
-      `${TELEGRAM_API}/getChat?chat_id=${TELEGRAM_CHAT_ID}`
-    )
+    const getChatUrl = ["https://", "api.telegram.org/bot", token, "/getChat?chat_id=", chatId].join("")
+    const chat = await fetch(getChatUrl)
     const { result } = await chat.json()
     if (!result?.title) return
 
@@ -185,10 +194,11 @@ async function updateChatTitle(isOutage) {
 
     if (newTitle === result.title) return
 
-    await fetch(`${TELEGRAM_API}/setChatTitle`, {
+    const setTitleUrl = ["https://", "api.telegram.org/bot", token, "/setChatTitle"].join("")
+    await fetch(setTitleUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, title: newTitle }),
+      body: JSON.stringify({ chat_id: chatId, title: newTitle }),
     })
   } catch (error) {
     console.error(`❌ Updating chat title failed: ${error.message}.`)
@@ -196,37 +206,41 @@ async function updateChatTitle(isOutage) {
 }
 
 async function sendNotification({ text, outageText }) {
-  if (!TELEGRAM_BOT_TOKEN) throw Error("❌ Missing telegram bot token.")
-  if (!TELEGRAM_CHAT_ID) throw Error("❌ Missing telegram chat id.")
+  const token = TELEGRAM_BOT_TOKEN?.trim()
+  const chatId = TELEGRAM_CHAT_ID?.trim()
+
+  if (!token) throw Error("❌ Missing telegram bot token.")
+  if (!chatId) throw Error("❌ Missing telegram chat id.")
 
   console.log("🌀 Sending notification...")
 
   const lastMessage = loadLastMessage() || {}
-  const isOutageChanged = lastMessage.outageText !== outageText
+  const isManualRun = process.env.GITHUB_EVENT_NAME === "workflow_dispatch"
+  const isOutageChanged = lastMessage.outageText !== outageText || isManualRun
   const isEdit = Boolean(lastMessage.message_id) && !isOutageChanged
   const isReply = Boolean(lastMessage.message_id) && isOutageChanged
 
   try {
-    const response = await fetch(
-      `${TELEGRAM_API}/${isEdit ? "editMessageText" : "sendMessage"}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: TELEGRAM_CHAT_ID,
-          text,
-          parse_mode: "HTML",
-          disable_notification: checkIsNight(),
-          message_id: isEdit ? lastMessage.message_id : undefined,
-          reply_parameters: isReply
-            ? {
-                message_id: lastMessage.message_id,
-                allow_sending_without_reply: true,
-              }
-            : undefined,
-        }),
-      }
-    )
+    const method = isEdit ? "editMessageText" : "sendMessage"
+    const apiUrl = ["https://", "api.telegram.org/bot", token, "/", method].join("")
+
+    const response = await fetch(apiUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: "HTML",
+        disable_notification: checkIsNight(),
+        message_id: isEdit ? lastMessage.message_id : undefined,
+        reply_parameters: isReply
+          ? {
+              message_id: lastMessage.message_id,
+              allow_sending_without_reply: true,
+            }
+          : undefined,
+      }),
+    })
 
     const data = await response.json()
 
@@ -241,7 +255,7 @@ async function sendNotification({ text, outageText }) {
     console.log("🟢 Notification sent.")
     return
   } catch (error) {
-    console.error(`❌ Sending notification failed: ${error.message}.`)
+    console.error(`❌ Sending notification failed: ${error.message}.`, error.cause || "")
 
     const isMessageLost =
       /message to edit not found|message can't be edited/i.test(error.message)
